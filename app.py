@@ -1,5 +1,6 @@
 # ---------------- IMPORTS ----------------
 import base64
+import copy
 import io
 import json
 import os
@@ -18,6 +19,9 @@ from datetime import datetime
 import requests
 from bs4 import BeautifulSoup
 from docx import Document
+from docx.oxml.ns import qn
+from docx.shared import RGBColor
+from docx.text.run import Run
 from dotenv import load_dotenv
 from flask import Flask, jsonify, render_template, request, send_file
 
@@ -60,6 +64,7 @@ def _unit(val):
 
 
 def calc_change(prev, curr):
+    """'▲ 1.2' / '▼ 0.5' (arrow = direction, no duplicate minus), '– 0' when unchanged, '-' when unknown."""
     p, c = _num(prev), _num(curr)
     if p is None or c is None:
         return "-"
@@ -70,7 +75,80 @@ def calc_change(prev, curr):
     elif pu == "s" and cu == "ms":
         p *= 1000
     d = round(c - p, 2)
-    return f"{'▲' if d > 0 else '▼'} {d}"
+    if d == 0:
+        return "– 0"
+    return f"{'▲' if d > 0 else '▼'} {abs(d):g}"
+
+
+# Which direction is good for each metric (others, e.g. DB size, stay uncoloured)
+LOWER_IS_BETTER = {"LOAD", "LCP", "CLS", "FID", "BROKEN", "DOWNTIME"}
+HIGHER_IS_BETTER = {"PAGESPEED", "SESSIONS", "UPTIME", "BACKUP"}
+GREEN, RED = RGBColor(0x1E, 0x84, 0x49), RGBColor(0xC0, 0x39, 0x2B)
+
+
+def change_colour(metric, change):
+    """Green if the number moved the good way, red if the bad way, None if unchanged/unknown/neutral."""
+    if metric == "SECURITY":
+        return RED if "Risk" in change else None
+    up, down = change.startswith("▲"), change.startswith("▼")
+    if not (up or down):
+        return None
+    if metric in LOWER_IS_BETTER:
+        return GREEN if down else RED
+    if metric in HIGHER_IS_BETTER:
+        return GREEN if up else RED
+    return None
+
+
+def colour_changes(doc, data):
+    """Fill every {{X_CHANGE}} placeholder and colour its run green/red. Runs before replace_text."""
+    targets = {k: v for k, v in data.items() if k.endswith("_CHANGE}}")}
+    for p in _all_paragraphs(doc):
+        for run in p.runs:
+            for key, val in targets.items():
+                if key in run.text:
+                    run.text = run.text.replace(key, str(val))
+                    colour = change_colour(key[2:-len("_CHANGE}}")], str(val))
+                    if colour is not None:
+                        run.font.color.rgb = colour
+                        run.font.bold = True
+
+
+# Symbols that many document fonts lack; Word then substitutes a random font (big / emoji-looking / misaligned)
+SYMBOL_FONTS = {"▲": "Segoe UI Symbol", "▼": "Segoe UI Symbol", "✔": "Segoe UI Symbol",
+                "⚠": "Segoe UI Symbol", "⏳": "Segoe UI Emoji"}
+_SYMBOL_RE = re.compile("([" + "".join(SYMBOL_FONTS) + "])")
+
+
+def fix_symbol_fonts(doc):
+    """Split each symbol into its own run with an explicit symbol font, keeping the run's other formatting."""
+    for p in _all_paragraphs(doc):
+        for run in list(p.runs):
+            parts = [x for x in _SYMBOL_RE.split(run.text) if x]
+            if len(parts) < 2 and not (parts and parts[0] in SYMBOL_FONTS):
+                continue
+            run.text = parts[0]
+            prev = run
+            for part in parts[1:]:
+                new_r = copy.deepcopy(run._r)
+                prev._r.addnext(new_r)
+                prev = Run(new_r, p)
+                prev.text = part
+        for run in p.runs:
+            font = SYMBOL_FONTS.get(run.text)
+            if font:
+                run.font.name = font
+                rfonts = run._r.get_or_add_rPr().get_or_add_rFonts()
+                for attr in ("w:ascii", "w:hAnsi", "w:cs", "w:eastAsia"):
+                    rfonts.set(qn(attr), font)
+
+
+def _all_paragraphs(doc):
+    yield from doc.paragraphs
+    for table in doc.tables:
+        for row in table.rows:
+            for cell in row.cells:
+                yield from cell.paragraphs
 
 
 def parse_hours(val):
@@ -506,7 +584,7 @@ def build_report(f):
 
     data["{{SECURITY_PREV}}"] = "N/A"
     data["{{SECURITY_CURR}}"] = f"{security_result} | {vt_result}"
-    data["{{SECURITY_CHANGE}}"] = "▲ Risk Detected" if is_risky else "▼ 0"
+    data["{{SECURITY_CHANGE}}"] = "▲ Risk Detected" if is_risky else "– 0"
     data["{{SECURITY_SUMMARY}}"] = f"{security_result} | {vt_result}"
 
     data["{{SEC_VULN}}"] = format_status(f.get("sec_vuln", ""))
@@ -587,7 +665,9 @@ def build_report(f):
     doc = Document(TEMPLATE)
     if not has_extra:
         remove_extra_task_row(doc)
+    colour_changes(doc, data)
     replace_text(doc, data)
+    fix_symbol_fonts(doc)
 
     safe = lambda s: re.sub(r"[^A-Za-z0-9._-]+", "_", s).strip("_")
     base_name = f"Maintenance_Report_{safe(host_key)}" + (f"_{safe(period)}" if period else "")
