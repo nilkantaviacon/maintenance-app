@@ -304,7 +304,9 @@
         </section>
 
         <section>
-            <h3>Additional Task <span style="font-weight:400;text-transform:none;letter-spacing:0;color:var(--text-dim)">(optional &mdash; leave Task Name blank and the row is left out of the report)</span></h3>
+            <h3>Additional Tasks <span style="font-weight:400;text-transform:none;letter-spacing:0;color:var(--text-dim)">(optional &mdash; one report row per task; tasks with a blank name are left out)</span></h3>
+            <div id="extra-tasks">
+            <div class="extra-task">
             <div class="form-grid">
                 <input name="task_extra" placeholder="Task Name" style="grid-column: span 2;">
                 <input name="est_extra" placeholder="Estimate">
@@ -317,6 +319,21 @@
             </div>
             <label style="margin-top:10px">Task Description</label>
             <textarea name="desc_extra" rows="2"></textarea>
+            </div>
+            </div>
+            <button type="button" id="add-extra-task" style="margin-top:10px">+ Add another task</button>
+            <script>
+            document.getElementById("add-extra-task").addEventListener("click", function () {
+                var list = document.getElementById("extra-tasks");
+                var copy = list.querySelector(".extra-task").cloneNode(true);
+                copy.querySelectorAll("input, textarea").forEach(function (el) { el.value = ""; });
+                copy.querySelectorAll("select").forEach(function (el) { el.selectedIndex = 0; });
+                copy.style.marginTop = "16px";
+                copy.style.paddingTop = "16px";
+                copy.style.borderTop = "1px solid rgba(128,128,128,.3)";
+                list.appendChild(copy);
+            });
+            </script>
         </section>
 
         <section>

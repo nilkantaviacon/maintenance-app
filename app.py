@@ -21,6 +21,7 @@ from bs4 import BeautifulSoup
 from docx import Document
 from docx.oxml.ns import qn
 from docx.shared import RGBColor
+from docx.table import _Row
 from docx.text.run import Run
 from dotenv import load_dotenv
 from flask import Flask, jsonify, render_template, request, send_file
@@ -365,12 +366,48 @@ def _replace_split_run(paragraph, key, value):
             paragraph.runs[i].text = ""
 
 
-def remove_extra_task_row(doc):
-    """Delete the 'additional task' row from the tasks table (used when it was left blank)."""
+def _extra_tasks(f):
+    """Additional tasks from the form (repeated fields) or a plain dict (single task). Blank names are skipped."""
+    def values(key):
+        if hasattr(f, "getlist"):
+            return f.getlist(key)
+        v = f.get(key, "")
+        return v if isinstance(v, list) else [v]
+
+    names = values("task_extra")
+    cols = {k: values(k) for k in ("desc_extra", "est_extra", "act_extra", "status_extra")}
+    pick = lambda k, i: (cols[k][i] if i < len(cols[k]) else "") or ""
+    return [
+        {"name": n.strip(), "desc": pick("desc_extra", i).strip(), "est": pick("est_extra", i).strip(),
+         "act": pick("act_extra", i).strip(), "status": pick("status_extra", i)}
+        for i, n in enumerate(names) if (n or "").strip()
+    ]
+
+
+def fill_extra_task_rows(doc, extras):
+    """Copy the template's additional-task row once per task, fill it, then drop the template row."""
     for table in doc.tables:
         for row in table.rows:
             if "{{TASK_EXTRA}}" in row.cells[0].text:
-                table._tbl.remove(row._tr)
+                tpl = row._tr
+                for t in extras:
+                    new_tr = copy.deepcopy(tpl)
+                    tpl.addprevious(new_tr)
+                    new_row = _Row(new_tr, table)
+                    values = {"{{TASK_EXTRA}}": t["name"], "{{DESC_EXTRA}}": t["desc"], "{{EST_EXTRA}}": t["est"],
+                              "{{ACT_EXTRA}}": t["act"], "{{STATUS_EXTRA}}": format_status(t["status"])}
+                    for cell in new_row.cells:
+                        for p in cell.paragraphs:
+                            for key, val in values.items():
+                                if key in p.text:
+                                    hit = False
+                                    for run in p.runs:
+                                        if key in run.text:
+                                            run.text = run.text.replace(key, val)
+                                            hit = True
+                                    if not hit:
+                                        _replace_split_run(p, key, val)
+                table._tbl.remove(tpl)
                 return
 
 
@@ -522,24 +559,15 @@ def build_report(f):
         elif status == "planned":
             planned += 1
 
-    # -------- EXTRA TASK (row is removed from the document if no task name) --------
-    task_extra = f.get("task_extra", "").strip()
-    has_extra = bool(task_extra)
-
-    data["{{TASK_EXTRA}}"] = task_extra
-    data["{{DESC_EXTRA}}"] = f.get("desc_extra", "")
-    data["{{EST_EXTRA}}"] = f.get("est_extra", "")
-    data["{{ACT_EXTRA}}"] = f.get("act_extra", "")
-    data["{{STATUS_EXTRA}}"] = format_status(f.get("status_extra", ""))
-
-    if has_extra:
-        total_hours += parse_hours(f.get("act_extra", ""))
-        extra_status = f.get("status_extra", "")
-        if extra_status == "completed":
+    # -------- ADDITIONAL TASKS (one report row per named task; none -> row removed) --------
+    extras = _extra_tasks(f)
+    for t in extras:
+        total_hours += parse_hours(t["act"])
+        if t["status"] == "completed":
             completed += 1
-        elif extra_status == "in_progress":
+        elif t["status"] == "in_progress":
             in_progress += 1
-        elif extra_status == "planned":
+        elif t["status"] == "planned":
             planned += 1
 
     # -------- TASK SUMMARY --------
@@ -613,8 +641,8 @@ def build_report(f):
     data["{{PERFORMANCE_SUMMARY}}"] = f"PageSpeed score changed by {ps_change}"
     data["{{BACKUP_SUMMARY}}"] = "All backups are up to date and verified"
 
-    desc_extra = f.get("desc_extra", "").strip()
-    data["{{CONTENT_SUMMARY}}"] = desc_extra if desc_extra else "No content updates"
+    descs = [t["desc"] or t["name"] for t in extras]
+    data["{{CONTENT_SUMMARY}}"] = "; ".join(descs) if descs else "No content updates"
 
     data["{{CARRY_OVER}}"] = f.get("carry_over", "").strip() or "None"
     data["{{CLIENT_NOTES}}"] = f.get("client_notes", "").strip() or "None"
@@ -663,8 +691,7 @@ def build_report(f):
 
     # -------- GENERATE FILE --------
     doc = Document(TEMPLATE)
-    if not has_extra:
-        remove_extra_task_row(doc)
+    fill_extra_task_rows(doc, extras)
     colour_changes(doc, data)
     replace_text(doc, data)
     fix_symbol_fonts(doc)
